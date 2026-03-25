@@ -1,24 +1,48 @@
-import fs from 'fs/promises';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import crypto from 'crypto';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 export class UploadController {
     constructor() {
-        this.uploadDir = path.join(__dirname, '../../public/uploads');
         this.maxFileSize = 5 * 1024 * 1024;
         this.allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
     }
 
-    async ensureUploadDir() {
-        try {
-            await fs.mkdir(this.uploadDir, { recursive: true });
-        } catch (error) {
-            console.error('Error creating upload directory:', error);
+    getSpacesConfig() {
+        const bucket = process.env.SPACES_BUCKET || process.env.DO_SPACES_BUCKET;
+        const region = process.env.SPACES_REGION || process.env.DO_SPACES_REGION;
+        const key = process.env.SPACES_KEY || process.env.SPACES_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
+        const secret = process.env.SPACES_SECRET || process.env.SPACES_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+
+        const endpoint = process.env.SPACES_ENDPOINT ||
+            process.env.DO_SPACES_ENDPOINT ||
+            (region ? `https://${region}.digitaloceanspaces.com` : null);
+
+        const publicBaseUrl = process.env.SPACES_PUBLIC_BASE_URL ||
+            process.env.SPACES_CDN_URL ||
+            process.env.DO_SPACES_PUBLIC_BASE_URL ||
+            (bucket && region ? `https://${bucket}.${region}.digitaloceanspaces.com` : null);
+
+        if (!bucket || !endpoint || !key || !secret) {
+            throw new Error(
+                'DigitalOcean Spaces is not fully configured. Set SPACES_BUCKET, SPACES_REGION, SPACES_KEY, and SPACES_SECRET.'
+            );
         }
+
+        return {
+            bucket,
+            endpoint,
+            publicBaseUrl: publicBaseUrl ? publicBaseUrl.replace(/\/+$/, '') : null,
+            client: new S3Client({
+                endpoint,
+                forcePathStyle: false,
+                region: 'us-east-1',
+                credentials: {
+                    accessKeyId: key,
+                    secretAccessKey: secret
+                }
+            })
+        };
     }
 
     async parseMultipartFormData(req) {
@@ -92,14 +116,12 @@ export class UploadController {
 
     async uploadProfilePicture(req, res, router) {
         try {
-            const userId = router.requireAuth(req, res);
-            if (!userId) {
+            const userId = parseInt(req.userId, 10);
+            if (!userId || Number.isNaN(userId)) {
                 return router.sendJson(res, { error: 'Unauthorized' }, 401);
             }
 
-            await this.ensureUploadDir();
-
-            const { fields, fileData, fileName, fileType } = await this.parseMultipartFormData(req);
+            const { fileData, fileName, fileType } = await this.parseMultipartFormData(req);
 
             if (!fileData || !fileName) {
                 return router.sendJson(res, { error: 'No file uploaded' }, 400);
@@ -119,16 +141,24 @@ export class UploadController {
 
             const ext = path.extname(fileName).toLowerCase();
             const uniqueName = `${crypto.randomBytes(16).toString('hex')}${ext}`;
-            const filePath = path.join(this.uploadDir, uniqueName);
+            const objectKey = `profile-pictures/${userId}/${uniqueName}`;
+            const spaces = this.getSpacesConfig();
 
-            await fs.writeFile(filePath, fileData);
+            await spaces.client.send(new PutObjectCommand({
+                Bucket: spaces.bucket,
+                Key: objectKey,
+                Body: fileData,
+                ContentType: fileType,
+                ACL: 'public-read',
+                CacheControl: 'public, max-age=31536000, immutable'
+            }));
 
-            const fileUrl = `/uploads/${uniqueName}`;
+            const fileUrl = `${spaces.publicBaseUrl}/${objectKey}`;
 
             router.sendJson(res, {
                 success: true,
                 url: fileUrl,
-                fileName: uniqueName
+                fileName: objectKey
             });
         } catch (error) {
             console.error('Error uploading file:', error);
