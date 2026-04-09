@@ -1,9 +1,56 @@
 import { Session } from '../models/Session.js';
 import { User } from '../models/User.js';
 import { PointsSystem } from './PointsSystem.js';
-import { Database } from '../config/database.js';
 
 export class SchedulingService {
+    static MIN_CANCEL_NOTICE_HOURS = 24;
+    static CANCELLATION_PENALTY = 50;
+    static FREE_SESSION_TUTOR_BONUS = 50;
+
+    static getSessionPointAmount(session) {
+        return session.pointCost !== undefined && session.pointCost !== null
+            ? session.pointCost
+            : 0;
+    }
+
+    static hoursUntilSession(session) {
+        const scheduledTime = new Date(session.scheduledTime);
+        return (scheduledTime.getTime() - Date.now()) / (1000 * 60 * 60);
+    }
+
+    static canCancelSession(session) {
+        return SchedulingService.hoursUntilSession(session) >= SchedulingService.MIN_CANCEL_NOTICE_HOURS;
+    }
+
+    static async applyPenalty(userId, amount) {
+        try {
+            if (amount <= 0) {
+                return {
+                    success: true,
+                    error: null
+                };
+            }
+
+            const user = await User.findById(userId);
+            if (!user) {
+                return {
+                    success: false,
+                    error: 'User not found'
+                };
+            }
+
+            const success = await User.updatePointsBalance(userId, user.pointsBalance - amount);
+            return {
+                success,
+                error: success ? null : 'Failed to apply cancellation penalty'
+            };
+        } catch (error) {
+            return {
+                success: false,
+                error: error.message || 'Failed to apply cancellation penalty'
+            };
+        }
+    }
 
     static async bookSession(tuteeId, tutorId, skillId, scheduledTime, pointCost = 10) {
         try {
@@ -44,20 +91,49 @@ export class SchedulingService {
                 };
             }
 
-            const session = await Session.create({
-                tutorId,
-                tuteeId,
-                skillId,
-                status: 'requested',
-                scheduledTime: scheduledTime.toISOString(),
-                pointCost: cost
-            });
+            if (cost > 0) {
+                const reservationResult = await PointsSystem.deductPoints(tuteeId, cost);
+                if (!reservationResult.success) {
+                    return {
+                        success: false,
+                        session: null,
+                        error: reservationResult.error || 'Failed to reserve points for this session'
+                    };
+                }
+            }
 
-            return {
-                success: true,
-                session: session.toJSON(),
-                error: null
-            };
+            try {
+                const session = await Session.create({
+                    tutorId,
+                    tuteeId,
+                    skillId,
+                    status: 'requested',
+                    scheduledTime: scheduledTime.toISOString(),
+                    pointCost: cost
+                });
+
+                return {
+                    success: true,
+                    session: session.toJSON(),
+                    message: cost > 0
+                        ? `Session booked successfully. ${cost} points have been reserved for this session.`
+                        : 'Session booked successfully.',
+                    error: null
+                };
+            } catch (createError) {
+                if (cost > 0) {
+                    const refundResult = await PointsSystem.addPoints(tuteeId, cost);
+                    if (!refundResult.success) {
+                        console.error('Failed to refund reserved points after booking error:', refundResult.error);
+                    }
+                }
+
+                return {
+                    success: false,
+                    session: null,
+                    error: createError.message || 'Failed to book session'
+                };
+            }
         } catch (error) {
             return {
                 success: false,
@@ -139,7 +215,7 @@ export class SchedulingService {
                 };
             }
 
-            if (session.status !== 'scheduled' && session.status !== 'requested') {
+            if (session.status !== 'scheduled') {
                 return {
                     success: false,
                     session: null,
@@ -157,46 +233,52 @@ export class SchedulingService {
 
             const willBeComplete = (isTutor || session.tutorConfirmed) && (!isTutor || session.tuteeConfirmed);
 
-            if (willBeComplete) {
-                const FREE_SESSION_TUTOR_BONUS = 50;
-                const pointsAmount = session.pointCost !== undefined && session.pointCost !== null 
-                    ? session.pointCost 
-                    : 0;
+            if (!willBeComplete) {
+                const updatedSession = await Session.updateStatus(sessionId, session.status, updates);
+                return {
+                    success: true,
+                    session: updatedSession ? updatedSession.toJSON() : null,
+                    message: 'Confirmation received. Waiting for other party to confirm.',
+                    error: null
+                };
+            }
 
-                if (pointsAmount > 0) {
-                    const transferResult = await PointsSystem.transferPoints(
-                        session.tuteeId,
-                        session.tutorId,
-                        pointsAmount
-                    );
+            const pointsAmount = SchedulingService.getSessionPointAmount(session);
+            let rewardApplied = false;
 
-                    if (!transferResult.success) {
-                        return {
-                            success: false,
-                            session: null,
-                            error: transferResult.error || 'Failed to transfer points'
-                        };
-                    }
-                } else {
-                    const bonusResult = await PointsSystem.addPoints(
-                        session.tutorId,
-                        FREE_SESSION_TUTOR_BONUS
-                    );
-
-                    if (!bonusResult.success) {
-                        console.error('Failed to add bonus points for free session:', bonusResult.error);
-                    }
+            if (pointsAmount > 0) {
+                const payoutResult = await PointsSystem.addPoints(session.tutorId, pointsAmount);
+                if (!payoutResult.success) {
+                    return {
+                        success: false,
+                        session: null,
+                        error: payoutResult.error || 'Failed to release reserved points'
+                    };
                 }
+                rewardApplied = true;
+            } else {
+                const bonusResult = await PointsSystem.addPoints(
+                    session.tutorId,
+                    SchedulingService.FREE_SESSION_TUTOR_BONUS
+                );
 
+                if (!bonusResult.success) {
+                    console.error('Failed to add bonus points for free session:', bonusResult.error);
+                } else {
+                    rewardApplied = true;
+                }
+            }
+
+            try {
                 const updatedSession = await Session.updateStatus(sessionId, 'completed', {
                     ...updates,
                     tutor_confirmed: true,
                     tutee_confirmed: true
                 });
 
-                const completionMessage = pointsAmount > 0 
-                    ? 'Session completed successfully' 
-                    : `Session completed successfully. Tutor received ${FREE_SESSION_TUTOR_BONUS} bonus points for the free session.`;
+                const completionMessage = pointsAmount > 0
+                    ? 'Session completed successfully. Reserved points have been released to the tutor.'
+                    : `Session completed successfully. Tutor received ${SchedulingService.FREE_SESSION_TUTOR_BONUS} bonus points for the free session.`;
 
                 return {
                     success: true,
@@ -204,14 +286,21 @@ export class SchedulingService {
                     message: completionMessage,
                     error: null
                 };
-            } else {
+            } catch (updateError) {
+                if (rewardApplied) {
+                    const rollbackAmount = pointsAmount > 0
+                        ? pointsAmount
+                        : SchedulingService.FREE_SESSION_TUTOR_BONUS;
+                    const rollbackResult = await PointsSystem.deductPoints(session.tutorId, rollbackAmount);
+                    if (!rollbackResult.success) {
+                        console.error('Failed to roll back tutor reward after completion error:', rollbackResult.error);
+                    }
+                }
 
-                const updatedSession = await Session.updateStatus(sessionId, session.status, updates);
                 return {
-                    success: true,
-                    session: updatedSession ? updatedSession.toJSON() : null,
-                    message: 'Confirmation received. Waiting for other party to confirm.',
-                    error: null
+                    success: false,
+                    session: null,
+                    error: updateError.message || 'Failed to complete session'
                 };
             }
         } catch (error) {
@@ -250,11 +339,40 @@ export class SchedulingService {
                 };
             }
 
-            const updatedSession = await Session.updateStatus(sessionId, 'cancelled');
+            const updatedSession = await Session.updateStatus(sessionId, 'cancelled', {
+                cancelled_by: tutorId,
+                cancellation_reason: 'Tutor rejected request',
+                penalty_points: 0
+            });
+
+            const pointsAmount = SchedulingService.getSessionPointAmount(session);
+            if (pointsAmount > 0) {
+                const refundResult = await PointsSystem.addPoints(session.tuteeId, pointsAmount);
+                if (!refundResult.success) {
+                    try {
+                        await Session.updateStatus(sessionId, 'requested', {
+                            cancelled_by: null,
+                            cancellation_reason: null,
+                            penalty_points: 0
+                        });
+                    } catch (rollbackError) {
+                        console.error('Failed to roll back rejected session after refund error:', rollbackError);
+                    }
+
+                    return {
+                        success: false,
+                        session: null,
+                        error: refundResult.error || 'Failed to refund reserved points'
+                    };
+                }
+            }
 
             return {
                 success: true,
                 session: updatedSession ? updatedSession.toJSON() : null,
+                message: pointsAmount > 0
+                    ? 'Session request rejected. Reserved session points were refunded.'
+                    : 'Session request rejected.',
                 error: null
             };
         } catch (error) {
@@ -293,37 +411,95 @@ export class SchedulingService {
                 };
             }
 
-            const db = Database.getInstance();
-            const CANCELLATION_PENALTY = 50;
-
-            if (session.status === 'scheduled') {
-                const user = await User.findById(userId);
-
-                const newBalance = user.pointsBalance - CANCELLATION_PENALTY;
-
-                await User.updatePointsBalance(userId, newBalance);
-
-                await db.getClient()
-                    .from('sessions')
-                    .update({
-                        status: 'cancelled',
-                        cancelled_by: userId,
-                        cancellation_reason: 'User cancelled',
-                        penalty_points: CANCELLATION_PENALTY
-                    })
-                    .eq('id', sessionId);
-            } else {
-
-                await Session.updateStatus(sessionId, 'cancelled');
+            if (!SchedulingService.canCancelSession(session)) {
+                return {
+                    success: false,
+                    session: null,
+                    error: `Sessions can only be cancelled at least ${SchedulingService.MIN_CANCEL_NOTICE_HOURS} hours before the scheduled time`
+                };
             }
 
-            return {
-                success: true,
-                message: session.status === 'scheduled' ?
-                    `Session cancelled. ${CANCELLATION_PENALTY} points penalty applied.` :
-                    'Session cancelled successfully.',
-                error: null
-            };
+            const pointsAmount = SchedulingService.getSessionPointAmount(session);
+            const penaltyAmount = session.status === 'scheduled'
+                ? SchedulingService.CANCELLATION_PENALTY
+                : 0;
+
+            let pointsRefunded = false;
+            let penaltyApplied = false;
+
+            if (pointsAmount > 0) {
+                const refundResult = await PointsSystem.addPoints(session.tuteeId, pointsAmount);
+                if (!refundResult.success) {
+                    return {
+                        success: false,
+                        session: null,
+                        error: refundResult.error || 'Failed to refund reserved points'
+                    };
+                }
+                pointsRefunded = true;
+            }
+
+            if (penaltyAmount > 0) {
+                const penaltyResult = await SchedulingService.applyPenalty(userId, penaltyAmount);
+                if (!penaltyResult.success) {
+                    if (pointsRefunded) {
+                        const refundRollback = await PointsSystem.deductPoints(session.tuteeId, pointsAmount);
+                        if (!refundRollback.success) {
+                            console.error('Failed to roll back refunded points after penalty error:', refundRollback.error);
+                        }
+                    }
+
+                    return {
+                        success: false,
+                        session: null,
+                        error: penaltyResult.error || 'Failed to apply cancellation penalty'
+                    };
+                }
+                penaltyApplied = true;
+            }
+
+            try {
+                await Session.updateStatus(sessionId, 'cancelled', {
+                    cancelled_by: userId,
+                    cancellation_reason: 'User cancelled',
+                    penalty_points: penaltyAmount
+                });
+
+                let cancellationMessage = 'Session cancelled successfully.';
+                if (pointsAmount > 0 && penaltyAmount > 0) {
+                    cancellationMessage = `Session cancelled. Reserved session points were refunded and a ${penaltyAmount} point penalty was applied.`;
+                } else if (pointsAmount > 0) {
+                    cancellationMessage = 'Session cancelled successfully. Reserved session points were refunded.';
+                } else if (penaltyAmount > 0) {
+                    cancellationMessage = `Session cancelled. A ${penaltyAmount} point penalty was applied.`;
+                }
+
+                return {
+                    success: true,
+                    message: cancellationMessage,
+                    error: null
+                };
+            } catch (updateError) {
+                if (pointsRefunded) {
+                    const refundRollback = await PointsSystem.deductPoints(session.tuteeId, pointsAmount);
+                    if (!refundRollback.success) {
+                        console.error('Failed to roll back refunded points after cancellation error:', refundRollback.error);
+                    }
+                }
+
+                if (penaltyApplied) {
+                    const penaltyRollback = await PointsSystem.addPoints(userId, penaltyAmount);
+                    if (!penaltyRollback.success) {
+                        console.error('Failed to roll back penalty after cancellation error:', penaltyRollback.error);
+                    }
+                }
+
+                return {
+                    success: false,
+                    session: null,
+                    error: updateError.message || 'Failed to cancel session'
+                };
+            }
         } catch (error) {
             return {
                 success: false,

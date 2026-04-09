@@ -1,6 +1,7 @@
 let dashboardPollInterval = null;
 let allUpcomingSessions = [];
 let allRecentSessions = [];
+const MIN_CANCEL_NOTICE_HOURS = 24;
 
 document.addEventListener('DOMContentLoaded', async () => {
     const auth = await requireAuth();
@@ -56,6 +57,12 @@ function clearFilters() {
     renderRecentSessions(allRecentSessions);
 }
 
+function canCancelSession(session) {
+    const scheduledTime = new Date(session.scheduledTime);
+    const hoursUntilSession = (scheduledTime.getTime() - Date.now()) / (1000 * 60 * 60);
+    return hoursUntilSession >= MIN_CANCEL_NOTICE_HOURS;
+}
+
 function renderUpcomingSessions(sessions) {
     const upcomingList = document.getElementById('upcomingSessions');
     if (sessions && sessions.length > 0) {
@@ -71,13 +78,17 @@ function renderUpcomingSessions(sessions) {
             const otherConfirmed = isTutorForSession ? session.tuteeConfirmed : session.tutorConfirmed;
 
             const canComplete = (isTutorForSession || isTuteeForSession) &&
-                               (session.status === 'scheduled') &&
+                               session.status === 'scheduled' &&
                                !hasConfirmed;
 
+            const cancellationOpen = canCancelSession(session);
             const canCancel = (isTutorForSession || isTuteeForSession) &&
-                             (session.status === 'scheduled' || session.status === 'requested');
+                             (session.status === 'scheduled' || session.status === 'requested') &&
+                             cancellationOpen;
 
             const waitingForOther = hasConfirmed && !otherConfirmed && session.status !== 'completed';
+            const cancellationLocked = !cancellationOpen &&
+                (session.status === 'scheduled' || session.status === 'requested');
 
             return `
                 <li class="list-group-item">
@@ -88,14 +99,15 @@ function renderUpcomingSessions(sessions) {
                                 ${new Date(session.scheduledTime).toLocaleString()}
                             </div>
                             <div style="color: var(--green-dark); font-size: 0.875rem; margin-top: 0.25rem;">
-                                💰 Cost: ${costDisplay}
+                                Cost: ${costDisplay}
                             </div>
-                            ${waitingForOther ? `<div style="color: var(--orange-primary); font-size: 0.875rem; font-weight: bold;">⌛ Waiting for other party to confirm</div>` : ''}
+                            ${waitingForOther ? `<div style="color: var(--orange-primary); font-size: 0.875rem; font-weight: bold;">Waiting for other party to confirm</div>` : ''}
+                            ${cancellationLocked ? `<div style="color: var(--gray-600); font-size: 0.875rem;">Cancellation closes ${MIN_CANCEL_NOTICE_HOURS} hours before the session.</div>` : ''}
                         </div>
                         <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
                             <span class="badge badge-primary">${session.status}</span>
-                            ${canComplete ? `<button onclick="completeSession(${session.id})" class="btn btn-success btn-sm" style="padding: 0.375rem 0.75rem;">✓ ${otherConfirmed ? 'Confirm & Complete' : 'Mark Complete'}</button>` : ''}
-                            ${canCancel ? `<button onclick="cancelSession(${session.id}, '${session.status}')" class="btn btn-danger btn-sm" style="padding: 0.375rem 0.75rem;">✕ Cancel</button>` : ''}
+                            ${canComplete ? `<button onclick="completeSession(${session.id})" class="btn btn-success btn-sm" style="padding: 0.375rem 0.75rem;">${otherConfirmed ? 'Confirm & Complete' : 'Mark Complete'}</button>` : ''}
+                            ${canCancel ? `<button onclick="cancelSession(${session.id}, '${session.status}')" class="btn btn-danger btn-sm" style="padding: 0.375rem 0.75rem;">Cancel</button>` : ''}
                         </div>
                     </div>
                 </li>
@@ -123,7 +135,7 @@ function renderRecentSessions(sessions) {
             const otherConfirmed = isTutorForSession ? session.tuteeConfirmed : session.tutorConfirmed;
 
             const canComplete = (isTutorForSession || isTuteeForSession) &&
-                               (session.status === 'scheduled') &&
+                               session.status === 'scheduled' &&
                                !hasConfirmed;
 
             const canRate = isTuteeForSession && session.status === 'completed' && !session.hasRated;
@@ -136,12 +148,12 @@ function renderRecentSessions(sessions) {
                             <div style="color: var(--gray-600); font-size: 0.875rem;">
                                 ${new Date(session.createdAt).toLocaleDateString()}
                             </div>
-                            <div style="color: var(--green-dark); font-size: 0.875rem; margin-top: 0.25rem;">💰 Cost: ${costDisplay}</div>
+                            <div style="color: var(--green-dark); font-size: 0.875rem; margin-top: 0.25rem;">Cost: ${costDisplay}</div>
                         </div>
                         <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
                             <span class="badge ${badgeClass}">${session.status}</span>
-                            ${canComplete ? `<button onclick="completeSession(${session.id})" class="btn btn-success btn-sm" style="padding: 0.375rem 0.75rem;">✓ ${otherConfirmed ? 'Confirm' : 'Complete'}</button>` : ''}
-                            ${canRate ? `<button onclick="showRatingModal(${session.id})" class="btn btn-warning btn-sm" style="padding: 0.375rem 0.75rem;">⭐ Rate</button>` : ''}
+                            ${canComplete ? `<button onclick="completeSession(${session.id})" class="btn btn-success btn-sm" style="padding: 0.375rem 0.75rem;">${otherConfirmed ? 'Confirm' : 'Complete'}</button>` : ''}
+                            ${canRate ? `<button onclick="showRatingModal(${session.id})" class="btn btn-warning btn-sm" style="padding: 0.375rem 0.75rem;">Rate</button>` : ''}
                         </div>
                     </div>
                 </li>
@@ -203,7 +215,6 @@ async function loadDashboard(silent = false) {
     if (data.user && data.user.isTutor) {
         await loadPendingRequests();
     } else {
-
         document.getElementById('pendingRequestsSection').style.display = 'none';
     }
 
@@ -254,7 +265,7 @@ async function loadPendingRequests() {
                                 <strong>Scheduled:</strong> ${formattedDate}
                             </p>
                             <p style="margin: 0.25rem 0; color: var(--green-dark);">
-                                <strong>💰 Cost:</strong> ${costDisplay}
+                                <strong>Cost:</strong> ${costDisplay}
                             </p>
                             <p style="margin: 0.25rem 0; color: var(--gray-600); font-size: 0.875rem;">
                                 Requested ${new Date(request.createdAt).toLocaleString()}
@@ -262,10 +273,10 @@ async function loadPendingRequests() {
                         </div>
                         <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
                             <button onclick="acceptSessionRequest(${request.id})" class="btn btn-success" style="padding: 0.5rem 1rem;">
-                                ✓ Accept
+                                Accept
                             </button>
                             <button onclick="rejectSessionRequest(${request.id})" class="btn btn-danger" style="padding: 0.5rem 1rem;">
-                                ✗ Reject
+                                Reject
                             </button>
                         </div>
                     </div>
@@ -318,7 +329,7 @@ async function rejectSessionRequest(sessionId) {
         });
 
         if (data.success) {
-            showNotification('Session request rejected.', 'info');
+            showNotification(data.message || 'Session request rejected.', 'info');
             await loadDashboard();
         } else {
             showNotification(data.error || 'Failed to reject session request', 'error');
@@ -331,8 +342,8 @@ async function rejectSessionRequest(sessionId) {
 
 async function cancelSession(sessionId, status) {
     const message = status === 'scheduled'
-        ? 'Are you sure you want to cancel this session? A 50 point penalty will be applied for cancelling a scheduled session.'
-        : 'Are you sure you want to cancel this request?';
+        ? 'Are you sure you want to cancel this session? Reserved session points will be refunded, but a 50 point penalty applies to scheduled session cancellations. Sessions can only be cancelled at least 24 hours in advance.'
+        : 'Are you sure you want to cancel this request? Reserved session points will be refunded. Requests can only be cancelled at least 24 hours before the session.';
 
     const confirmed = await showConfirm(message, 'Cancel Session');
     if (!confirmed) return;
@@ -446,7 +457,6 @@ async function submitRating(e) {
             document.getElementById('ratingModal').classList.remove('active');
             await loadDashboard();
         } else {
-
             if (data.error && data.error.includes('already reviewed')) {
                 showNotification('You have already rated this session.', 'warning');
             } else {

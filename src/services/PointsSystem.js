@@ -3,6 +3,44 @@ import { Database } from '../config/database.js';
 
 export class PointsSystem {
 
+    static async adjustPoints(userId, delta) {
+        try {
+            if (delta === 0) {
+                return {
+                    success: true,
+                    error: null
+                };
+            }
+
+            const user = await User.findById(userId);
+            if (!user) {
+                return {
+                    success: false,
+                    error: 'User not found'
+                };
+            }
+
+            const newBalance = user.pointsBalance + delta;
+            if (newBalance < 0) {
+                return {
+                    success: false,
+                    error: 'Insufficient points balance'
+                };
+            }
+
+            const success = await User.updatePointsBalance(userId, newBalance);
+            return {
+                success,
+                error: success ? null : 'Failed to update points'
+            };
+        } catch (error) {
+            return {
+                success: false,
+                error: error.message || 'Failed to update points'
+            };
+        }
+    }
+
     static async transferPoints(fromUserId, toUserId, amount) {
         try {
             if (amount <= 0) {
@@ -85,23 +123,29 @@ export class PointsSystem {
                 };
             }
 
-            const user = await User.findById(userId);
-            if (!user) {
-                return {
-                    success: false,
-                    error: 'User not found'
-                };
-            }
-
-            const success = await User.updatePointsBalance(userId, user.pointsBalance + amount);
-            return {
-                success,
-                error: success ? null : 'Failed to update points'
-            };
+            return await PointsSystem.adjustPoints(userId, amount);
         } catch (error) {
             return {
                 success: false,
                 error: error.message || 'Failed to add points'
+            };
+        }
+    }
+
+    static async deductPoints(userId, amount) {
+        try {
+            if (amount <= 0) {
+                return {
+                    success: false,
+                    error: 'Amount must be positive'
+                };
+            }
+
+            return await PointsSystem.adjustPoints(userId, -amount);
+        } catch (error) {
+            return {
+                success: false,
+                error: error.message || 'Failed to deduct points'
             };
         }
     }
