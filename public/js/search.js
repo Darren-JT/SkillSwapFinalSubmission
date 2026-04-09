@@ -482,7 +482,7 @@ async function submitBooking() {
     });
 
     if (data.success) {
-        showBookingAlert('Session booked successfully! Redirecting...', 'success');
+        showBookingAlert(data.message || 'Session booked successfully! Redirecting...', 'success');
         setTimeout(() => {
             window.location.href = '/dashboard.html';
         }, 1500);
